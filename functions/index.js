@@ -19,7 +19,25 @@ async function getPushTarget(uid) {
     const user = await admin.firestore().doc(`users/${uid}`).get();
     token = user.data()?.fcmToken || null;
   }
-  return { token, notify: d.notify || {} };
+  return { token, notify: d.notify || {}, newPostUnread: d.newPostUnread || 0 };
+}
+
+// 새 물품·일자리 알림이 켜져 있는지 (설정이 없으면 기본값 적용)
+const isNewItemOn = (notify) =>
+  NEW_ITEM_NOTIFY_DEFAULT_ON ? notify?.newItem !== false : notify?.newItem === true;
+
+// 앱 아이콘 배지에 더하는 "안 본 새 글 수" (상한 99)
+const NEW_POST_BADGE_CAP = 99;
+const newPostBadgePart = (n) => Math.min(Math.max(Number(n) || 0, 0), NEW_POST_BADGE_CAP);
+
+// 수신자의 안 읽은 채팅 총 개수 (unreadCount.[uid] 합산)
+// sendMsg에서 increment를 addDoc 전에 먼저 커밋하므로 +1 보정 없이 그대로 합산한다.
+async function getChatUnreadTotal(uid) {
+  const chatsSnap = await admin.firestore()
+    .collection("chats")
+    .where("participants", "array-contains", uid)
+    .get();
+  return chatsSnap.docs.reduce((sum, d) => sum + (d.data().unreadCount?.[uid] || 0), 0);
 }
 
 // 무효 토큰 제거: 저장된 값이 방금 실패한 토큰과 같을 때만 지운다
@@ -68,7 +86,7 @@ exports.onNewMessage = onDocumentCreated(
       return;
     }
 
-    const { token: fcmToken, notify } = await getPushTarget(recipientId);
+    const { token: fcmToken, notify, newPostUnread } = await getPushTarget(recipientId);
 
     console.log("[onNewMessage]", JSON.stringify({
       tokenTargetUid: recipientId,
@@ -80,18 +98,14 @@ exports.onNewMessage = onDocumentCreated(
     if (notify.chat === false) return;
     if (!fcmToken) return;
 
-    // 수신자의 안 읽은 메시지 총 개수 계산 (unreadCount.[recipientId] 합산)
-    // sendMsg에서 increment를 addDoc 전에 먼저 커밋하므로 +1 보정 없이 그대로 합산한다.
-    const chatsSnap = await admin.firestore()
-      .collection("chats")
-      .where("participants", "array-contains", recipientId)
-      .get();
+    // 수신자의 안 읽은 메시지 총 개수 (계산은 getChatUnreadTotal 에 있음 — 로직 변경 없음)
+    const unreadMsgCount = await getChatUnreadTotal(recipientId);
+    // 앱 아이콘 배지 = 안 읽은 채팅 + 안 본 새 글. 새 글 알림을 켠 사용자만 더한다
+    // (끈 사용자는 newPostUnread 가 남아 있어도 무시 → 채팅 배지가 기존과 동일).
+    const newPostPart = isNewItemOn(notify) ? newPostBadgePart(newPostUnread) : 0;
+    const badgeCount = unreadMsgCount + newPostPart;
 
-    const unreadMsgCount = chatsSnap.docs.reduce((sum, d) => {
-      return sum + (d.data().unreadCount?.[recipientId] || 0);
-    }, 0);
-
-    console.log("[onNewMessage]", JSON.stringify({ unreadMsgCount }));
+    console.log("[onNewMessage]", JSON.stringify({ unreadMsgCount, newPostPart, badgeCount }));
 
     await admin.messaging().send({
       token: fcmToken,
@@ -99,9 +113,9 @@ exports.onNewMessage = onDocumentCreated(
         title: msg.fromName || "공쓰재 새 메시지",
         body: msg.text,
       },
-      data: { chatId, itemTitle: itemTitle || "", badge: String(unreadMsgCount) },
+      data: { chatId, itemTitle: itemTitle || "", badge: String(badgeCount) },
       apns: {
-        payload: { aps: { sound: "default", badge: unreadMsgCount } },
+        payload: { aps: { sound: "default", badge: badgeCount } },
       },
       android: {
         notification: { sound: "default", channelId: "chat" },
@@ -135,6 +149,24 @@ async function getNewPostRecipients(sellerId) {
     if (on) out.push({ uid: d.id, token: x.fcmToken });
   });
   return out;
+}
+
+// 새 글 알림 수신자의 "안 본 새 글 수"를 +1 하고 증가된 실제 값을 돌려준다 (increment 는 원자적이라 연달아 와도 정확).
+async function bumpNewPostUnread(uid) {
+  const ref = admin.firestore().doc(`userPrivate/${uid}`);
+  await ref.update({ newPostUnread: admin.firestore.FieldValue.increment(1) });
+  return (await ref.get()).data()?.newPostUnread || 0;
+}
+
+// 수신자별 배지 값 = 안 읽은 채팅 + 안 본 새 글. 계산에 실패하면 undefined — 배지를 싣지 않아 서비스워커가 배지를 건드리지 않는다.
+async function computeNewPostBadge(uid) {
+  try {
+    const [chatUnread, newPostUnread] = await Promise.all([getChatUnreadTotal(uid), bumpNewPostUnread(uid)]);
+    return chatUnread + newPostBadgePart(newPostUnread);
+  } catch (e) {
+    console.error("[notifyNewPost] 배지 계산 실패:", uid, e?.message);
+    return undefined;
+  }
 }
 
 // 새 글(items·jobs) 생성 → 알림을 켠 사용자에게 FCM 푸시. 수정에는 반응하지 않는다(생성 트리거만 사용).
@@ -181,17 +213,22 @@ async function notifyNewPost(kind, event) {
     ? (post.postType === "guhami" ? "구해요" : (post.price > 0 ? "새 판매" : "새 나눔"))
     : (post.jobType === "gujik" ? "새 구직" : "새 구인");
   const path = `/?p=${type}/${id}`;
+  // aps.badge 는 넣지 않는다: iOS PWA 는 서비스워커의 setAppBadge(data.badge) 만 쓰고, aps.badge 를 같이 보내면 이중 증가했었다.
   const base = {
     notification: { title: `공쓰재 · ${label}`, body: String(post.title || "").slice(0, 100) },
-    data: { kind: "newPost", link: path },
     webpush: { fcmOptions: { link: `${SITE_URL}${path}` } },
     apns: { payload: { aps: { sound: "default" } } },
   };
 
   let sent = 0, failed = 0;
-  for (let i = 0; i < recipients.length; i += 500) {
-    const chunk = recipients.slice(i, i + 500);
-    const res = await admin.messaging().sendEach(chunk.map((r) => ({ ...base, token: r.token })));
+  for (let i = 0; i < recipients.length; i += 50) {
+    const chunk = recipients.slice(i, i + 50);
+    const badges = await Promise.all(chunk.map((r) => computeNewPostBadge(r.uid)));
+    const res = await admin.messaging().sendEach(chunk.map((r, idx) => ({
+      ...base,
+      token: r.token,
+      data: { kind: "newPost", link: path, ...(badges[idx] !== undefined ? { badge: String(badges[idx]) } : {}) },
+    })));
     await Promise.all(res.responses.map(async (r, idx) => {
       if (r.success) { sent++; return; }
       failed++;
