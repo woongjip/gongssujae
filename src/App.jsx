@@ -2,7 +2,7 @@ import { useState, useMemo, useRef, useEffect, Fragment, useCallback } from "rea
 import Cropper from "react-easy-crop";
 import {
   db, auth, storage, storageRef, uploadBytes, getDownloadURL, deleteObject,
-  registerFCMToken, unregisterFCMToken, requestAndRegisterFCM, logEvent,
+  registerFCMToken, unregisterFCMToken, requestAndRegisterFCM, blockFcmRegistration, logEvent,
   collection, addDoc, updateDoc, deleteDoc, doc,
   onSnapshot, query, orderBy, serverTimestamp,
   setDoc, getDoc, getDocs, where, increment, arrayUnion, arrayRemove,
@@ -399,6 +399,8 @@ export default function App(){
   const [withdrawModal,setWithdrawModal]=useState(null); // null | "confirm1" | "confirm2"
   const [withdrawInput,setWithdrawInput]=useState("");
   const [withdrawing,setWithdrawing]=useState(false);
+  const [withdrawDone,setWithdrawDone]=useState(false); // 탈퇴 완료 안내
+  const withdrawnUidRef=useRef(null); // 탈퇴 진행 중/완료한 uid — 이 uid 로는 userPrivate 를 다시 쓰지 않는다
   const [mypageTab,setMypageTab]=useState("info");
   const [boostToast,setBoostToast]=useState(false);
   const [showPrefR,setShowPrefR]=useState(false);
@@ -1113,6 +1115,9 @@ export default function App(){
     if(!currentUser)return;
     const uid=currentUser.uid;
     setWithdrawing(true);
+    // 탈퇴 시작: 토큰 갱신·새 글 카운터 초기화가 지워진 userPrivate 를 되살리지 않게 막는다
+    withdrawnUidRef.current=uid;
+    blockFcmRegistration(uid);
     try{
       // 1. 내 게시글 익명화 (items·jobs)
       const myItemsSnap=await getDocs(query(collection(db,"items"),where("sellerId","==",uid)));
@@ -1131,8 +1136,15 @@ export default function App(){
       await deleteDoc(doc(db,"users",uid));
       // 6. Firebase Auth 삭제 (반드시 마지막)
       await deleteUser(auth.currentUser);
+      // 마무리: 진행 표시·모달을 정리하고 완료 안내 → 홈(둘러보기 모드)
+      setWithdrawing(false);
+      setWithdrawModal(null);setWithdrawInput("");
+      setAuthStep("splash");
       goHome();
+      setWithdrawDone(true);
     }catch(e){
+      withdrawnUidRef.current=null; // 탈퇴 실패 — 막아 둔 쓰기를 다시 허용
+      blockFcmRegistration(null);
       setWithdrawing(false);
       if(e.code==="auth/requires-recent-login"){
         setWithdrawModal(null);
@@ -1331,7 +1343,7 @@ export default function App(){
   // 앱이 화면에 보이면 "봤다"로 간주해 0 으로 되돌린다 (보이는 동안 새 글이 와도 즉시 0)
   const clearNewPostUnread=useCallback(()=>{
     const uid=currentUser?.uid;
-    if(!uid)return;
+    if(!uid||uid===withdrawnUidRef.current)return;
     setNewPostUnread(0);
     setDoc(doc(db,"userPrivate",uid),{newPostUnread:0},{merge:true}).catch(()=>{});
   },[currentUser?.uid]);
@@ -2901,6 +2913,16 @@ export default function App(){
           </button>
         </div>
       </div></div>)}
+
+      {/* 회원 탈퇴 — 완료 안내 */}
+      {withdrawDone&&(<div style={{position:"absolute",inset:0,background:"rgba(0,0,0,0.5)",display:"flex",alignItems:"center",justifyContent:"center",padding:24,zIndex:320}}>
+        <div style={{background:"#fff",borderRadius:18,padding:"28px 22px 20px",width:"100%",maxWidth:340,textAlign:"center",boxShadow:"0 8px 32px rgba(0,0,0,0.25)"}}>
+          <div style={{fontSize:34,marginBottom:10}}>👋</div>
+          <div style={{fontSize:17,fontWeight:700,color:"#1a1a1a",marginBottom:8}}>탈퇴가 완료되었어요</div>
+          <div style={{fontSize:13,color:"#888",lineHeight:1.7,marginBottom:20}}>그동안 공쓰재를 이용해 주셔서 감사합니다.<br/>언제든 다시 찾아주세요.</div>
+          <button onClick={()=>setWithdrawDone(false)} style={{width:"100%",height:46,borderRadius:12,border:"none",background:ACCENT,color:"#fff",fontSize:15,fontWeight:600,cursor:"pointer"}}>확인</button>
+        </div>
+      </div>)}
 
       {/* 거래 후기 */}
       {reviewModal&&(<div style={{position:"absolute",inset:0,background:"rgba(0,0,0,0.5)",display:"flex",alignItems:"flex-end",zIndex:200}}><div style={{background:"#fff",borderRadius:"20px 20px 0 0",padding:"24px 20px 32px",width:"100%",boxSizing:"border-box"}}><div style={{fontSize:16,fontWeight:600,marginBottom:4}}>거래 후기 — 앙코르</div><div style={{fontSize:13,color:"#888",marginBottom:4}}>"{reviewModal.title}" 거래가 어떠셨나요?</div><div style={{fontSize:11,color:"#bbb",marginBottom:20}}>후기는 👏 앙코르 카운트에 반영됩니다</div><div style={{display:"flex",gap:12}}><button onClick={()=>submitReview(true)} style={{flex:1,height:52,borderRadius:14,border:"none",background:LIGHT,color:ACCENT,fontSize:15,fontWeight:600,cursor:"pointer"}}>👍 좋았어요<br/><span style={{fontSize:11,fontWeight:400}}>+1회</span></button><button onClick={()=>submitReview(false)} style={{flex:1,height:52,borderRadius:14,border:"none",background:"#fff0f2",color:"#c62828",fontSize:15,fontWeight:600,cursor:"pointer"}}>👎 별로였어요<br/><span style={{fontSize:11,fontWeight:400}}>-1회</span></button></div><button onClick={()=>setReviewModal(null)} style={{width:"100%",marginTop:12,background:"none",border:"none",color:"#aaa",fontSize:13,cursor:"pointer",padding:"8px 0"}}>건너뛰기</button></div></div>)}

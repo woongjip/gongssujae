@@ -55,6 +55,10 @@ export async function getMessagingInstance() {
 const FCM_REFRESH_MS = 7 * 24 * 60 * 60 * 1000;
 let _lastFcmCheck = 0;
 let _fcmBusy = false;
+// 회원 탈퇴 중/후에 userPrivate 를 되살리지 않도록, 탈퇴하는 uid 에 대한 토큰 등록을 막는다.
+// (다른 계정으로 로그인하면 uid 가 달라 자동으로 풀린다. 탈퇴 실패 시에는 null 로 해제)
+let _fcmBlockedUid = null;
+export function blockFcmRegistration(uid) { _fcmBlockedUid = uid; }
 
 // getToken 실패 시 3초 뒤 1회 재시도 (iOS 앱에서 서비스워커 준비 전 호출되는 경우 대비)
 async function getTokenWithRetry(msg) {
@@ -70,6 +74,7 @@ async function getTokenWithRetry(msg) {
 // 토큰을 userPrivate(본인·어드민만 읽기)에 저장. 전환기 동안 users.fcmToken 에도 함께 기록.
 // force 가 아니면, 저장된 토큰이 같고 7일 이내로 갱신됐으면 쓰기를 생략한다.
 async function saveFcmToken(uid, token, { force = false } = {}) {
+  if (uid === _fcmBlockedUid) return;
   if (!force) {
     try {
       const snap = await getDoc(doc(db, "userPrivate", uid));
@@ -86,6 +91,7 @@ async function saveFcmToken(uid, token, { force = false } = {}) {
 // 이미 권한이 있을 때만 조용히 토큰 갱신. 앱 시작·복귀 시 호출.
 // minIntervalMs: 이 간격 안에 성공한 적이 있으면 건너뜀 (복귀 시 과도한 호출 방지)
 export async function registerFCMToken(uid, { minIntervalMs = 0 } = {}) {
+  if (uid === _fcmBlockedUid) return;
   if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
   if (minIntervalMs && Date.now() - _lastFcmCheck < minIntervalMs) return;
   if (_fcmBusy) return;
@@ -94,7 +100,7 @@ export async function registerFCMToken(uid, { minIntervalMs = 0 } = {}) {
     const msg = await getMessagingInstance();
     if (!msg) return;
     const token = await getTokenWithRetry(msg);
-    if (!token) return;
+    if (!token || uid === _fcmBlockedUid) return; // getToken 을 기다리는 사이 탈퇴가 시작됐을 수 있음
     await saveFcmToken(uid, token);
     _lastFcmCheck = Date.now();
   } catch (e) { console.warn("FCM 등록 실패:", e); }
