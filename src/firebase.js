@@ -51,16 +51,54 @@ export async function getMessagingInstance() {
   } catch { return null; }
 }
 
-// 이미 권한이 있을 때만 조용히 토큰 갱신 (onAuthStateChanged에서 자동 호출)
-export async function registerFCMToken(uid) {
-  if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
-  const msg = await getMessagingInstance();
-  if (!msg) return;
+// 같은 토큰이라도 이 간격이 지나면 fcmTokenUpdatedAt 을 다시 기록 (토큰 나이 추적)
+const FCM_REFRESH_MS = 7 * 24 * 60 * 60 * 1000;
+let _lastFcmCheck = 0;
+let _fcmBusy = false;
+
+// getToken 실패 시 3초 뒤 1회 재시도 (iOS 앱에서 서비스워커 준비 전 호출되는 경우 대비)
+async function getTokenWithRetry(msg) {
   try {
-    const token = await getToken(msg, { vapidKey: VAPID_KEY });
+    return await getToken(msg, { vapidKey: VAPID_KEY });
+  } catch (e) {
+    console.warn("FCM getToken 실패, 3초 후 재시도:", e);
+    await new Promise(r => setTimeout(r, 3000));
+    return await getToken(msg, { vapidKey: VAPID_KEY });
+  }
+}
+
+// 토큰을 userPrivate(본인·어드민만 읽기)에 저장. 전환기 동안 users.fcmToken 에도 함께 기록.
+// force 가 아니면, 저장된 토큰이 같고 7일 이내로 갱신됐으면 쓰기를 생략한다.
+async function saveFcmToken(uid, token, { force = false } = {}) {
+  if (!force) {
+    try {
+      const snap = await getDoc(doc(db, "userPrivate", uid));
+      const d = snap.exists() ? snap.data() : {};
+      const age = d.fcmTokenUpdatedAt?.toMillis ? Date.now() - d.fcmTokenUpdatedAt.toMillis() : Infinity;
+      if (d.fcmToken === token && age < FCM_REFRESH_MS) return;
+    } catch (e) { /* 읽기 실패 시 그냥 쓴다 */ }
+  }
+  await setDoc(doc(db, "userPrivate", uid), { fcmToken: token, fcmTokenUpdatedAt: serverTimestamp() }, { merge: true });
+  try { await updateDoc(doc(db, "users", uid), { fcmToken: token }); }
+  catch (e) { console.warn("users.fcmToken 호환 쓰기 실패(무시):", e); }
+}
+
+// 이미 권한이 있을 때만 조용히 토큰 갱신. 앱 시작·복귀 시 호출.
+// minIntervalMs: 이 간격 안에 성공한 적이 있으면 건너뜀 (복귀 시 과도한 호출 방지)
+export async function registerFCMToken(uid, { minIntervalMs = 0 } = {}) {
+  if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
+  if (minIntervalMs && Date.now() - _lastFcmCheck < minIntervalMs) return;
+  if (_fcmBusy) return;
+  _fcmBusy = true;
+  try {
+    const msg = await getMessagingInstance();
+    if (!msg) return;
+    const token = await getTokenWithRetry(msg);
     if (!token) return;
-    await updateDoc(doc(db, "users", uid), { fcmToken: token });
-  } catch (e) { console.log("FCM 등록 실패:", e); }
+    await saveFcmToken(uid, token);
+    _lastFcmCheck = Date.now();
+  } catch (e) { console.warn("FCM 등록 실패:", e); }
+  finally { _fcmBusy = false; }
 }
 
 // 사용자 액션(버튼 클릭)에서만 호출 — 권한 요청 포함
@@ -71,21 +109,20 @@ export async function requestAndRegisterFCM(uid) {
   try {
     const permission = await Notification.requestPermission();
     if (permission !== "granted") return false;
-    const token = await getToken(msg, { vapidKey: VAPID_KEY });
+    const token = await getTokenWithRetry(msg);
     if (!token) return false;
-    await updateDoc(doc(db, "users", uid), { fcmToken: token });
+    await saveFcmToken(uid, token, { force: true });
+    _lastFcmCheck = Date.now();
     return true;
-  } catch (e) { console.log("FCM 등록 실패:", e); return false; }
+  } catch (e) { console.warn("FCM 등록 실패:", e); return false; }
 }
 
 export async function unregisterFCMToken(uid) {
-  const msg = await getMessagingInstance();
-  if (!msg) return;
   try {
-    const token = await getToken(msg, { vapidKey: VAPID_KEY });
-    if (!token) return;
-    await updateDoc(doc(db, "users", uid), { fcmToken: deleteField() });
-  } catch (e) { console.log("FCM 토큰 제거 실패:", e); }
+    await setDoc(doc(db, "userPrivate", uid), { fcmToken: deleteField(), fcmTokenUpdatedAt: deleteField() }, { merge: true });
+  } catch (e) { console.warn("FCM 토큰 제거 실패(userPrivate):", e); }
+  try { await updateDoc(doc(db, "users", uid), { fcmToken: deleteField() }); }
+  catch (e) { console.warn("FCM 토큰 제거 실패(users):", e); }
 }
 
 export {

@@ -2,6 +2,30 @@ const { onDocumentCreated, onDocumentUpdated, onDocumentWritten } = require("fir
 const admin = require("firebase-admin");
 admin.initializeApp();
 
+// FCM 토큰 조회: userPrivate 우선, 없으면 users (전환기 fallback)
+async function getFcmToken(uid) {
+  const priv = await admin.firestore().doc(`userPrivate/${uid}`).get();
+  const t = priv.data()?.fcmToken;
+  if (t) return t;
+  const user = await admin.firestore().doc(`users/${uid}`).get();
+  return user.data()?.fcmToken || null;
+}
+
+// 무효 토큰 제거: 저장된 값이 방금 실패한 토큰과 같을 때만 지운다
+// (그 사이 클라이언트가 새 토큰으로 갱신했다면 건드리지 않음)
+async function clearFcmToken(uid, badToken) {
+  const del = admin.firestore.FieldValue.delete();
+  const privRef = admin.firestore().doc(`userPrivate/${uid}`);
+  const userRef = admin.firestore().doc(`users/${uid}`);
+  const [priv, user] = await Promise.all([privRef.get(), userRef.get()]);
+  if (priv.data()?.fcmToken === badToken) {
+    await privRef.update({ fcmToken: del, fcmTokenUpdatedAt: del });
+  }
+  if (user.data()?.fcmToken === badToken) {
+    await userRef.update({ fcmToken: del });
+  }
+}
+
 // 새 채팅 메시지 → 수신자에게 FCM 푸시 알림
 exports.onNewMessage = onDocumentCreated(
   "chats/{chatId}/messages/{messageId}",
@@ -33,8 +57,7 @@ exports.onNewMessage = onDocumentCreated(
       return;
     }
 
-    const userDoc = await admin.firestore().doc(`users/${recipientId}`).get();
-    const fcmToken = userDoc.data()?.fcmToken;
+    const fcmToken = await getFcmToken(recipientId);
 
     console.log("[onNewMessage]", JSON.stringify({
       tokenTargetUid: recipientId,
@@ -70,11 +93,12 @@ exports.onNewMessage = onDocumentCreated(
         notification: { sound: "default", channelId: "chat" },
       },
     }).catch(async (err) => {
-      console.error("[onNewMessage] FCM 전송 실패:", err?.errorInfo?.code, err?.message);
-      // 무효 토큰이면 users 문서에서 제거한다.
-      const invalid = ["messaging/registration-token-not-registered", "messaging/invalid-argument"];
-      if (invalid.includes(err?.errorInfo?.code)) {
-        await admin.firestore().doc(`users/${recipientId}`).update({ fcmToken: admin.firestore.FieldValue.delete() });
+      const code = err?.errorInfo?.code;
+      console.error("[onNewMessage] FCM 전송 실패:", code, err?.message);
+      // 토큰이 등록 해제된 경우에만 제거한다.
+      // invalid-argument 는 페이로드 문제로도 나므로 정상 토큰을 지우지 않는다.
+      if (code === "messaging/registration-token-not-registered") {
+        await clearFcmToken(recipientId, fcmToken);
         console.log("[onNewMessage] 무효 토큰 제거:", recipientId);
       }
     });
@@ -99,6 +123,34 @@ exports.onFcmTokenUpdated = onDocumentUpdated("users/{uid}", async (event) => {
 
   await Promise.all(stale.map(d => d.ref.update({ fcmToken: admin.firestore.FieldValue.delete() })));
   console.log("[onFcmTokenUpdated] 중복 토큰 제거:", stale.map(d => d.id));
+});
+
+// FCM 토큰 중복 정리 (userPrivate 기준): 같은 토큰이 다른 계정에 남아있으면 제거
+// 전환기 동안 users.fcmToken 의 중복도 함께 정리한다.
+exports.onPrivateFcmTokenWritten = onDocumentWritten("userPrivate/{uid}", async (event) => {
+  const before = event.data.before.data()?.fcmToken;
+  const after  = event.data.after.data()?.fcmToken;
+  if (!after || after === before) return;
+
+  const uid = event.params.uid;
+  const del = admin.firestore.FieldValue.delete();
+  const [privSnap, userSnap] = await Promise.all([
+    admin.firestore().collection("userPrivate").where("fcmToken", "==", after).get(),
+    admin.firestore().collection("users").where("fcmToken", "==", after).get(),
+  ]);
+
+  const stalePriv  = privSnap.docs.filter(d => d.id !== uid);
+  const staleUsers = userSnap.docs.filter(d => d.id !== uid);
+  if (stalePriv.length === 0 && staleUsers.length === 0) return;
+
+  await Promise.all([
+    ...stalePriv.map(d => d.ref.update({ fcmToken: del, fcmTokenUpdatedAt: del })),
+    ...staleUsers.map(d => d.ref.update({ fcmToken: del })),
+  ]);
+  console.log("[onPrivateFcmTokenWritten] 중복 토큰 제거:", JSON.stringify({
+    userPrivate: stalePriv.map(d => d.id),
+    users: staleUsers.map(d => d.id),
+  }));
 });
 
 // 거래 후기 → 판매자 공연온도 업데이트

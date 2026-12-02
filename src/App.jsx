@@ -520,7 +520,6 @@ export default function App(){
             }catch(e){console.log("userPrivate load:",e);}
             setUserProfile(userData);
           }
-          registerFCMToken(user.uid);
         }catch(e){console.log("profile load:",e);}
       }else{
         setCurrentUser(null);setUserProfile(null);setIsAdmin(false);
@@ -529,6 +528,16 @@ export default function App(){
     });
     return()=>unsub();
   },[]);
+
+  // FCM 토큰 갱신: 프로필 로드 후 1회 + 앱이 다시 보일 때 6시간 간격 (프로필 로드 try 와 분리)
+  useEffect(()=>{
+    const uid=currentUser?.uid;
+    if(!uid||!userProfile)return;
+    registerFCMToken(uid);
+    const onVisible=()=>{if(document.visibilityState==="visible")registerFCMToken(uid,{minIntervalMs:6*60*60*1000});};
+    document.addEventListener("visibilitychange",onVisible);
+    return()=>document.removeEventListener("visibilitychange",onVisible);
+  },[currentUser?.uid,!!userProfile]);
 
   // isAdmin 실시간 감시: Firestore에서 isAdmin 필드가 바뀌면 즉시 반영
   useEffect(()=>{
