@@ -19,12 +19,18 @@ async function getPushTarget(uid) {
     const user = await admin.firestore().doc(`users/${uid}`).get();
     token = user.data()?.fcmToken || null;
   }
-  return { token, notify: d.notify || {}, newPostUnread: d.newPostUnread || 0 };
+  return { token, notify: d.notify || {}, newPostUnread: d.newPostUnread || 0, keywordCount: d.keywordCount || 0 };
 }
 
 // 새 물품·일자리 알림이 켜져 있는지 (설정이 없으면 기본값 적용)
 const isNewItemOn = (notify) =>
   NEW_ITEM_NOTIFY_DEFAULT_ON ? notify?.newItem !== false : notify?.newItem === true;
+
+// 키워드 알림이 켜져 있는지: 키워드를 등록했고 토글을 끄지 않은 사용자 (토글 기본값은 켜짐)
+const isKeywordOn = (notify, keywordCount) => keywordCount > 0 && notify?.keyword !== false;
+
+// 새 글 몫을 배지에 더할 대상: 새 글 알림 또는 키워드 알림을 받는 사용자
+const countsNewPostBadge = (notify, keywordCount) => isNewItemOn(notify) || isKeywordOn(notify, keywordCount);
 
 // 앱 아이콘 배지에 더하는 "안 본 새 글 수" (상한 99)
 const NEW_POST_BADGE_CAP = 99;
@@ -86,7 +92,7 @@ exports.onNewMessage = onDocumentCreated(
       return;
     }
 
-    const { token: fcmToken, notify, newPostUnread } = await getPushTarget(recipientId);
+    const { token: fcmToken, notify, newPostUnread, keywordCount } = await getPushTarget(recipientId);
 
     console.log("[onNewMessage]", JSON.stringify({
       tokenTargetUid: recipientId,
@@ -100,9 +106,9 @@ exports.onNewMessage = onDocumentCreated(
 
     // 수신자의 안 읽은 메시지 총 개수 (계산은 getChatUnreadTotal 에 있음 — 로직 변경 없음)
     const unreadMsgCount = await getChatUnreadTotal(recipientId);
-    // 앱 아이콘 배지 = 안 읽은 채팅 + 안 본 새 글. 새 글 알림을 켠 사용자만 더한다
-    // (끈 사용자는 newPostUnread 가 남아 있어도 무시 → 채팅 배지가 기존과 동일).
-    const newPostPart = isNewItemOn(notify) ? newPostBadgePart(newPostUnread) : 0;
+    // 앱 아이콘 배지 = 안 읽은 채팅 + 안 본 새 글. 새 글·키워드 알림을 받는 사용자만 더한다
+    // (둘 다 끈 사용자는 newPostUnread 가 남아 있어도 무시 → 채팅 배지가 기존과 동일).
+    const newPostPart = countsNewPostBadge(notify, keywordCount) ? newPostBadgePart(newPostUnread) : 0;
     const badgeCount = unreadMsgCount + newPostPart;
 
     console.log("[onNewMessage]", JSON.stringify({ unreadMsgCount, newPostPart, badgeCount }));
@@ -147,6 +153,45 @@ async function getNewPostRecipients(sellerId) {
     if (!x.fcmToken) return;
     const on = NEW_ITEM_NOTIFY_DEFAULT_ON ? x.notify?.newItem !== false : x.notify?.newItem === true;
     if (on) out.push({ uid: d.id, token: x.fcmToken });
+  });
+  return out;
+}
+
+// ── 키워드 알림 ──
+// 정규화: NFC, 소문자, 연속 공백은 한 칸으로. 공백을 아예 지우지는 않는다 —
+// 지우면 "나의 자전거"가 "의자" 키워드에 걸리는 식으로 단어 경계를 넘는 오탐이 생긴다.
+const normText = (s) => String(s || "").normalize("NFC").toLowerCase().replace(/\s+/g, " ").trim();
+
+// 글에서 비교할 텍스트: 제목 + 물품명(또는 단체명) + 설명 + 분류(카테고리/분야)
+function postSearchText(kind, p) {
+  const parts = kind === "items"
+    ? [p.title, p.itemName, p.desc, ...(Array.isArray(p.category) ? p.category : [p.category])]
+    : [p.title, p.org, p.desc, p.field];
+  return normText(parts.filter(Boolean).join(" "));
+}
+
+// 사용자 키워드(최대 10개·각 20자) 중 글 텍스트에 부분 일치하는 것. 알림 본문에는 사용자가 입력한 표기를 쓴다.
+function matchKeywords(keywords, text) {
+  const out = [];
+  if (!Array.isArray(keywords)) return out;
+  for (const raw of keywords.slice(0, 10)) {
+    const k = String(raw || "").trim().slice(0, 20);
+    const n = normText(k);
+    if (n && text.includes(n) && !out.includes(k)) out.push(k);
+  }
+  return out;
+}
+
+// 키워드 알림 수신자: keywordCount > 0 인 사용자의 keywords 를 글 텍스트와 대조 (부분 일치 스캔)
+async function getKeywordRecipients(sellerId, text) {
+  const snap = await admin.firestore().collection("userPrivate").where("keywordCount", ">", 0).get();
+  const out = [];
+  snap.docs.forEach((d) => {
+    if (d.id === sellerId) return;
+    const x = d.data();
+    if (!x.fcmToken || x.notify?.keyword === false) return;
+    const keywords = matchKeywords(x.keywords, text);
+    if (keywords.length > 0) out.push({ uid: d.id, token: x.fcmToken, keywords });
   });
   return out;
 }
@@ -202,8 +247,23 @@ async function notifyNewPost(kind, event) {
     return;
   }
 
-  const recipients = await getNewPostRecipients(post.sellerId);
-  console.log(tag, JSON.stringify({ id, sellerId: post.sellerId, recipients: recipients.length }));
+  const [newItemRecipients, keywordRecipients] = await Promise.all([
+    getNewPostRecipients(post.sellerId),
+    getKeywordRecipients(post.sellerId, postSearchText(kind, post)),
+  ]);
+  // 새 물품 알림과 키워드 알림이 모두 해당되는 사용자는 한 명으로 합쳐 한 번만 보낸다 (키워드 문구 우선).
+  const targets = new Map(); // uid → { uid, token, keywords }
+  newItemRecipients.forEach((r) => targets.set(r.uid, { uid: r.uid, token: r.token, keywords: [] }));
+  keywordRecipients.forEach((r) => {
+    const t = targets.get(r.uid);
+    if (t) t.keywords = r.keywords; else targets.set(r.uid, { uid: r.uid, token: r.token, keywords: r.keywords });
+  });
+  const recipients = [...targets.values()];
+  console.log(tag, JSON.stringify({
+    id, sellerId: post.sellerId, recipients: recipients.length,
+    newItem: newItemRecipients.length, keyword: keywordRecipients.length,
+    both: newItemRecipients.filter((r) => keywordRecipients.some((k) => k.uid === r.uid)).length,
+  }));
   if (recipients.length === 0) return;
 
   // TODO: 사용자당 하루 상한 (현재 생략 — 글이 적음). 수신자 목록 단계에서 오늘 발송 수를 확인해 걸러낼 자리.
@@ -215,10 +275,16 @@ async function notifyNewPost(kind, event) {
   const path = `/?p=${type}/${id}`;
   // aps.badge 는 넣지 않는다: iOS PWA 는 서비스워커의 setAppBadge(data.badge) 만 쓰고, aps.badge 를 같이 보내면 이중 증가했었다.
   const base = {
-    notification: { title: `공쓰재 · ${label}`, body: String(post.title || "").slice(0, 100) },
     webpush: { fcmOptions: { link: `${SITE_URL}${path}` } },
     apns: { payload: { aps: { sound: "default" } } },
   };
+  // 키워드가 맞은 사용자에게는 맞은 키워드를 제목에 표시 ("의자" 또는 "의자 외 1")
+  const notificationFor = (r) => r.keywords.length > 0
+    ? {
+        title: `공쓰재 · 키워드 '${r.keywords[0]}'${r.keywords.length > 1 ? ` 외 ${r.keywords.length - 1}` : ""}`,
+        body: `${label} · ${String(post.title || "")}`.slice(0, 100),
+      }
+    : { title: `공쓰재 · ${label}`, body: String(post.title || "").slice(0, 100) };
 
   let sent = 0, failed = 0;
   for (let i = 0; i < recipients.length; i += 50) {
@@ -226,6 +292,7 @@ async function notifyNewPost(kind, event) {
     const badges = await Promise.all(chunk.map((r) => computeNewPostBadge(r.uid)));
     const res = await admin.messaging().sendEach(chunk.map((r, idx) => ({
       ...base,
+      notification: notificationFor(r),
       token: r.token,
       data: { kind: "newPost", link: path, ...(badges[idx] !== undefined ? { badge: String(badges[idx]) } : {}) },
     })));

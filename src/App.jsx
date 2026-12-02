@@ -410,6 +410,7 @@ export default function App(){
   const [adminTab,setAdminTab]=useState("dashboard");
   const [annForm,setAnnForm]=useState(null); // 어드민 공지/행사 편집 폼
   const [annSaving,setAnnSaving]=useState(false);
+  const [kwInput,setKwInput]=useState(""); // 키워드 알림 입력창
   const [annPreview,setAnnPreview]=useState(null); // "banner" | "popup"
   const [allUsers,setAllUsers]=useState([]);
   const [allUserPrivate,setAllUserPrivate]=useState({});
@@ -504,6 +505,7 @@ export default function App(){
               userData.temp=privData.temp??36.5;
               userData.preferredRegion=privData.preferredRegion||"";
               userData.notify=privData.notify||{};
+              userData.keywords=Array.isArray(privData.keywords)?privData.keywords:[];
               // 구 계정 마이그레이션: users에 남아있는 민감 필드 → userPrivate으로 이동
               const PRIV_KEYS=["phone","email","address","interests","temp","preferredRegion"];
               const toPrivate={},toDel={};
@@ -1268,6 +1270,28 @@ export default function App(){
     }
   }
 
+  // 키워드 알림: userPrivate.keywords (최대 10개·각 20자) + keywordCount(서버가 키워드 보유자를 쿼리하는 용도)
+  async function saveKeywords(list){
+    if(!currentUser)return;
+    const prev=userProfile?.keywords||[];
+    setUserProfile(p=>({...p,keywords:list}));
+    try{await setDoc(doc(db,"userPrivate",currentUser.uid),{keywords:list,keywordCount:list.length},{merge:true});}
+    catch(e){
+      console.error("[saveKeywords]",e);
+      setUserProfile(p=>({...p,keywords:prev}));
+      alert("키워드를 저장하지 못했어요. 잠시 후 다시 시도해주세요.");
+    }
+  }
+  function addKeyword(){
+    const k=kwInput.replace(/\s+/g," ").trim().slice(0,20);
+    if(!k)return;
+    const list=userProfile?.keywords||[];
+    if(list.length>=10){alert("키워드는 최대 10개까지 등록할 수 있어요.");return;}
+    if(list.some(x=>x.toLowerCase()===k.toLowerCase())){setKwInput("");return;}
+    setKwInput("");
+    saveKeywords([...list,k]);
+  }
+
   // ── Computed ──
   const filtItems=useMemo(()=>{
     let l=items.filter(i=>i.hidden!==true);
@@ -1289,6 +1313,7 @@ export default function App(){
   // ── 안 본 새 글 수 (userPrivate.newPostUnread) — 서버가 새 글 알림을 보낼 때 +1, 앱이 보이면 0 ──
   const [newPostUnread,setNewPostUnread]=useState(0);
   const [newItemNotifyOn,setNewItemNotifyOn]=useState(NEW_ITEM_NOTIFY_DEFAULT_ON);
+  const [keywordNotifyOn,setKeywordNotifyOn]=useState(false); // 키워드를 등록했고 토글을 끄지 않음
   useEffect(()=>{
     const uid=currentUser?.uid;
     if(!uid){setNewPostUnread(0);return;}
@@ -1296,10 +1321,11 @@ export default function App(){
       const d=snap.exists()?snap.data():{};
       setNewPostUnread(Number(d.newPostUnread)||0);
       setNewItemNotifyOn(d.notify?.newItem??NEW_ITEM_NOTIFY_DEFAULT_ON);
+      setKeywordNotifyOn((Number(d.keywordCount)||0)>0&&d.notify?.keyword!==false);
     },()=>{});
   },[currentUser?.uid]);
-  // 서버와 같은 규칙: 새 글 알림을 켠 사용자만 더하고 상한은 99
-  const newPostBadgePart=newItemNotifyOn?Math.min(Math.max(newPostUnread,0),99):0;
+  // 서버와 같은 규칙: 새 글 알림 또는 키워드 알림을 받는 사용자만 더하고 상한은 99
+  const newPostBadgePart=(newItemNotifyOn||keywordNotifyOn)?Math.min(Math.max(newPostUnread,0),99):0;
   const newPostBadgePartRef=useRef(0);
   newPostBadgePartRef.current=newPostBadgePart;
   // 앱이 화면에 보이면 "봤다"로 간주해 0 으로 되돌린다 (보이는 동안 새 글이 와도 즉시 0)
@@ -1971,6 +1997,8 @@ export default function App(){
               const granted=typeof Notification!=="undefined"&&Notification.permission==="granted";
               const chatOn=userProfile?.notify?.chat!==false;
               const newItemOn=userProfile?.notify?.newItem??NEW_ITEM_NOTIFY_DEFAULT_ON;
+              const kwOn=userProfile?.notify?.keyword!==false;
+              const keywords=userProfile?.keywords||[];
               const sw=(on,toggle,label)=>(
                 <button onClick={toggle} aria-label={label} aria-pressed={on} style={{width:46,height:26,borderRadius:13,border:"none",cursor:"pointer",position:"relative",flexShrink:0,background:on?ACCENT:"#ccc",transition:"background .15s"}}>
                   <span style={{position:"absolute",top:3,left:on?23:3,width:20,height:20,borderRadius:"50%",background:"#fff",transition:"left .15s"}}/>
@@ -1987,7 +2015,25 @@ export default function App(){
                 <div style={{padding:"12px 16px",fontSize:12,color:"#888",fontWeight:500}}>알림 종류</div>
                 {row("ti-message-circle","채팅 알림","새 채팅 메시지가 오면 알려줘요",sw(chatOn,()=>setNotifyPref("chat",!chatOn),"채팅 알림"))}
                 {row("ti-package","새 물품·일자리 알림","새 나눔·판매·구해요·일자리 글이 올라오면 알려줘요",sw(newItemOn,()=>setNotifyPref("newItem",!newItemOn),"새 물품·일자리 알림"))}
-                {row("ti-tag","키워드 알림","준비 중이에요",<span style={{fontSize:11,color:"#bbb",flexShrink:0}}>준비 중</span>)}
+                {row("ti-tag","키워드 알림","등록한 키워드가 든 새 글이 올라오면 알려줘요",sw(kwOn,()=>setNotifyPref("keyword",!kwOn),"키워드 알림"))}
+                {kwOn&&<div style={{padding:"4px 16px 16px 62px"}}>
+                  {keywords.length>0&&<div style={{display:"flex",flexWrap:"wrap",gap:6,marginBottom:10}}>
+                    {keywords.map(k=>(
+                      <span key={k} style={{display:"inline-flex",alignItems:"center",gap:4,padding:"5px 8px 5px 11px",borderRadius:16,background:LIGHT,color:ACCENT,fontSize:13}}>
+                        {k}
+                        <button onClick={()=>saveKeywords(keywords.filter(x=>x!==k))} aria-label={`${k} 삭제`} style={{background:"none",border:"none",color:ACCENT,cursor:"pointer",fontSize:14,padding:0,lineHeight:1,display:"flex"}}><i className="ti ti-x"/></button>
+                      </span>
+                    ))}
+                  </div>}
+                  <div style={{display:"flex",gap:6}}>
+                    <input value={kwInput} onChange={e=>setKwInput(e.target.value)}
+                      onKeyDown={e=>{if(e.key==="Enter"){if(e.nativeEvent.isComposing||e.keyCode===229)return;e.preventDefault();addKeyword();}}}
+                      maxLength={20} placeholder={keywords.length>=10?"최대 10개까지 등록했어요":"예: 의자, LED, 의상"} disabled={keywords.length>=10}
+                      style={{...inp,flex:1,minWidth:0,fontSize:16,padding:"9px 12px"}}/>
+                    <button onClick={addKeyword} disabled={!kwInput.trim()||keywords.length>=10} style={{padding:"0 14px",borderRadius:10,border:"none",background:kwInput.trim()&&keywords.length<10?ACCENT:"#ddd",color:"#fff",fontSize:13,cursor:"pointer",flexShrink:0}}>추가</button>
+                  </div>
+                  <div style={{fontSize:11,color:"#999",marginTop:6,lineHeight:1.6}}>{keywords.length}/10 · 제목·설명·분류에 키워드가 들어간 글만 알려줘요 (글자 일부만 맞아도 알려줘요)</div>
+                </div>}
                 {!granted&&<div style={{padding:"10px 16px",fontSize:11,color:"#e65100",background:"#fff8f0",borderTop:`0.5px solid ${DIVIDER}`,lineHeight:1.6}}>기기 알림 권한이 꺼져 있어서, 위 설정과 관계없이 알림이 오지 않아요.</div>}
               </div>);
             })()}</div></div>)}
