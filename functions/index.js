@@ -6,7 +6,7 @@ const SITE_URL = "https://twr.or.kr";
 
 // 새 물품·일자리 알림 기본값. false = 옵트인(notify.newItem 이 true 인 사람만), true = 옵트아웃(false 로 끈 사람만 제외).
 // 켜짐 전환 시 이 값과 클라이언트(App.jsx)의 NEW_ITEM_NOTIFY_DEFAULT_ON 을 함께 바꾼다.
-const NEW_ITEM_NOTIFY_DEFAULT_ON = false;
+const NEW_ITEM_NOTIFY_DEFAULT_ON = true;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
