@@ -17,7 +17,7 @@ const NO_SHOW=["공연없음","없음","공연 없음","없음","none","없"];
 const hasShowTag=t=>t&&!NO_SHOW.includes(t.trim());
 const BG="#FAFAF8",DIVIDER="#EDEAE5";
 // 새 물품·일자리 알림 기본값 (notify.newItem 이 없을 때). 켜짐 전환 시 functions/index.js 의 NEW_ITEM_NOTIFY_DEFAULT_ON 과 함께 바꾼다.
-const NEW_ITEM_NOTIFY_DEFAULT_ON=false;
+const NEW_ITEM_NOTIFY_DEFAULT_ON=true;
 const todayKey=()=>{const d=new Date();return `${d.getFullYear()}-${d.getMonth()+1}-${d.getDate()}`;};
 // 현재 공지/행사 기본값(fallback). 실제 값은 Firestore config/announcement 가 덮어씀 — 문서가 없거나 읽기 실패 시 이 값 사용
 const DEFAULT_ANNOUNCEMENT={
