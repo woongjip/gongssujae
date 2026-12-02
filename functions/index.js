@@ -2,6 +2,14 @@ const { onDocumentCreated, onDocumentUpdated, onDocumentWritten } = require("fir
 const admin = require("firebase-admin");
 admin.initializeApp();
 
+const SITE_URL = "https://twr.or.kr";
+
+// 새 물품·일자리 알림 기본값. false = 옵트인(notify.newItem 이 true 인 사람만), true = 옵트아웃(false 로 끈 사람만 제외).
+// 켜짐 전환 시 이 값과 클라이언트(App.jsx)의 NEW_ITEM_NOTIFY_DEFAULT_ON 을 함께 바꾼다.
+const NEW_ITEM_NOTIFY_DEFAULT_ON = false;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 // 발송 대상 조회: FCM 토큰(userPrivate 우선, 없으면 users — 전환기 fallback) + 알림 설정(notify)
 async function getPushTarget(uid) {
   const priv = await admin.firestore().doc(`userPrivate/${uid}`).get();
@@ -110,6 +118,95 @@ exports.onNewMessage = onDocumentCreated(
     });
   }
 );
+
+// 새 글 알림 수신자: 설정이 켜진 사용자 중 토큰이 있고 작성자 본인이 아닌 사람.
+// 옵트인(기본): notify.newItem == true 만 쿼리. 옵트아웃: 토큰 보유자 전체를 읽어 false 로 끈 사람만 제외.
+async function getNewPostRecipients(sellerId) {
+  const col = admin.firestore().collection("userPrivate");
+  const snap = NEW_ITEM_NOTIFY_DEFAULT_ON
+    ? await col.where("fcmToken", ">", "").get()
+    : await col.where("notify.newItem", "==", true).get();
+  const out = [];
+  snap.docs.forEach((d) => {
+    if (d.id === sellerId) return;
+    const x = d.data();
+    if (!x.fcmToken) return;
+    const on = NEW_ITEM_NOTIFY_DEFAULT_ON ? x.notify?.newItem !== false : x.notify?.newItem === true;
+    if (on) out.push({ uid: d.id, token: x.fcmToken });
+  });
+  return out;
+}
+
+// 새 글(items·jobs) 생성 → 알림을 켠 사용자에게 FCM 푸시. 수정에는 반응하지 않는다(생성 트리거만 사용).
+async function notifyNewPost(kind, event) {
+  const post = event.data?.data();
+  if (!post) return;
+  const id = event.params.postId;
+  const tag = `[notifyNewPost:${kind}]`;
+  if (post.hidden === true) return;
+
+  // 1) 롤백 대비: 클라이언트가 연락처 저장 실패 시 방금 만든 글을 지운다. 잠깐 기다린 뒤 아직 있는지 확인.
+  await sleep(5000);
+  const fresh = await event.data.ref.get();
+  if (!fresh.exists) { console.log(tag, "글이 이미 삭제됨(롤백) — 발송 안 함", id); return; }
+
+  // 2) 중복 제출 대비: 같은 작성자·같은 제목이 60초 안에 더 일찍 생긴 글이 있으면 이 글은 건너뛴다.
+  const myMs = post.createdAt?.toMillis?.() ?? Date.now();
+  const dup = await admin.firestore().collection(kind)
+    .where("sellerId", "==", post.sellerId).where("title", "==", post.title).get();
+  const earlier = dup.docs.some((d) => {
+    if (d.id === id) return false;
+    const c = d.data().createdAt?.toMillis?.();
+    if (c == null || Math.abs(c - myMs) > 60 * 1000) return false;
+    return c < myMs || (c === myMs && d.id < id);
+  });
+  if (earlier) { console.log(tag, "60초 내 같은 작성자·제목 중복 — 발송 안 함", id); return; }
+
+  // 3) 이벤트 재전달(at-least-once)로 두 번 보내지 않도록 문서 id 로 선점. 이미 있으면 create 가 실패한다.
+  try {
+    await admin.firestore().doc(`notifyLog/${kind}_${id}`).create({ at: admin.firestore.FieldValue.serverTimestamp() });
+  } catch (e) {
+    console.log(tag, "이미 처리된 글 — 발송 안 함", id);
+    return;
+  }
+
+  const recipients = await getNewPostRecipients(post.sellerId);
+  console.log(tag, JSON.stringify({ id, sellerId: post.sellerId, recipients: recipients.length }));
+  if (recipients.length === 0) return;
+
+  // TODO: 사용자당 하루 상한 (현재 생략 — 글이 적음). 수신자 목록 단계에서 오늘 발송 수를 확인해 걸러낼 자리.
+
+  const type = kind === "items" ? "item" : "job";
+  const label = kind === "items"
+    ? (post.postType === "guhami" ? "구해요" : (post.price > 0 ? "새 판매" : "새 나눔"))
+    : (post.jobType === "gujik" ? "새 구직" : "새 구인");
+  const path = `/?p=${type}/${id}`;
+  const base = {
+    notification: { title: `공쓰재 · ${label}`, body: String(post.title || "").slice(0, 100) },
+    data: { kind: "newPost", link: path },
+    webpush: { fcmOptions: { link: `${SITE_URL}${path}` } },
+    apns: { payload: { aps: { sound: "default" } } },
+  };
+
+  let sent = 0, failed = 0;
+  for (let i = 0; i < recipients.length; i += 500) {
+    const chunk = recipients.slice(i, i + 500);
+    const res = await admin.messaging().sendEach(chunk.map((r) => ({ ...base, token: r.token })));
+    await Promise.all(res.responses.map(async (r, idx) => {
+      if (r.success) { sent++; return; }
+      failed++;
+      const code = r.error?.code;
+      console.error(tag, "FCM 전송 실패:", code, chunk[idx].uid);
+      if (code === "messaging/registration-token-not-registered") {
+        await clearFcmToken(chunk[idx].uid, chunk[idx].token);
+      }
+    }));
+  }
+  console.log(tag, JSON.stringify({ id, sent, failed }));
+}
+
+exports.onItemCreated = onDocumentCreated("items/{postId}", (event) => notifyNewPost("items", event));
+exports.onJobCreated = onDocumentCreated("jobs/{postId}", (event) => notifyNewPost("jobs", event));
 
 // FCM 토큰 중복 정리: 같은 토큰이 다른 계정에 남아있으면 서버에서 제거
 exports.onFcmTokenUpdated = onDocumentUpdated("users/{uid}", async (event) => {

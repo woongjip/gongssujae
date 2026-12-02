@@ -14,6 +14,28 @@ firebase.initializeApp({
   appId: "1:779975780698:web:6d82afbd89c7fb5d0cab63"
 });
 
+// 알림 클릭: data.link 가 있으면 해당 글로 이동한다. link 가 없는 알림(채팅 등)은 건드리지 않아 기존 동작 유지.
+// firebase.messaging() 이 자체 notificationclick 핸들러를 등록하므로 그보다 먼저 등록해야 우리 쪽이 먼저 실행된다.
+self.addEventListener('notificationclick', (event) => {
+  const d = event.notification?.data || {};
+  const link = d.link || d.FCM_MSG?.data?.link;
+  if (!link) return;
+  event.stopImmediatePropagation();
+  event.notification.close();
+  const url = new URL(link, self.location.origin).href;
+  event.waitUntil((async () => {
+    const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    for (const c of wins) {
+      if (new URL(c.url).origin === self.location.origin && 'focus' in c) {
+        await c.focus();
+        if ('navigate' in c) { try { await c.navigate(url); } catch (_) {} }
+        return;
+      }
+    }
+    await self.clients.openWindow(url);
+  })());
+});
+
 const messaging = firebase.messaging();
 
 messaging.onBackgroundMessage((payload) => {
@@ -38,8 +60,9 @@ messaging.onBackgroundMessage((payload) => {
   // iOS PWA는 apns.aps.badge가 아닌 Web Badge API로만 뱃지가 설정된다.
   // Cloud Functions가 data.badge에 넣어준 정확한 개수로 뱃지를 찍는다.
   // SW 전역에서는 navigator 대신 self.navigator 를 사용해야 iOS WebKit에서 안전하다.
+  // data.badge 가 없는 알림(새 글 알림 등)은 뱃지를 건드리지 않는다 — 없을 때 0 으로 취급하면 채팅 안 읽음 뱃지가 지워진다.
   const badge = parseInt(payload.data?.badge || '0', 10);
-  if (self.navigator?.setAppBadge) {
+  if (payload.data?.badge !== undefined && self.navigator?.setAppBadge) {
     const p = badge > 0
       ? self.navigator.setAppBadge(badge)
       : self.navigator.clearAppBadge();

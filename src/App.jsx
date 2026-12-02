@@ -16,6 +16,8 @@ function storagePathFromUrl(url){try{const m=url.match(/\/o\/(.+?)(?:\?|$)/);ret
 const NO_SHOW=["공연없음","없음","공연 없음","없음","none","없"];
 const hasShowTag=t=>t&&!NO_SHOW.includes(t.trim());
 const BG="#FAFAF8",DIVIDER="#EDEAE5";
+// 새 물품·일자리 알림 기본값 (notify.newItem 이 없을 때). 켜짐 전환 시 functions/index.js 의 NEW_ITEM_NOTIFY_DEFAULT_ON 과 함께 바꾼다.
+const NEW_ITEM_NOTIFY_DEFAULT_ON=false;
 const todayKey=()=>{const d=new Date();return `${d.getFullYear()}-${d.getMonth()+1}-${d.getDate()}`;};
 // 현재 공지/행사 기본값(fallback). 실제 값은 Firestore config/announcement 가 덮어씀 — 문서가 없거나 읽기 실패 시 이 값 사용
 const DEFAULT_ANNOUNCEMENT={
@@ -1930,6 +1932,12 @@ export default function App(){
 {(()=>{
               const granted=typeof Notification!=="undefined"&&Notification.permission==="granted";
               const chatOn=userProfile?.notify?.chat!==false;
+              const newItemOn=userProfile?.notify?.newItem??NEW_ITEM_NOTIFY_DEFAULT_ON;
+              const sw=(on,toggle,label)=>(
+                <button onClick={toggle} aria-label={label} aria-pressed={on} style={{width:46,height:26,borderRadius:13,border:"none",cursor:"pointer",position:"relative",flexShrink:0,background:on?ACCENT:"#ccc",transition:"background .15s"}}>
+                  <span style={{position:"absolute",top:3,left:on?23:3,width:20,height:20,borderRadius:"50%",background:"#fff",transition:"left .15s"}}/>
+                </button>
+              );
               const row=(icon,label,desc,control)=>(
                 <div style={{display:"flex",alignItems:"center",gap:12,padding:"14px 16px",borderTop:`0.5px solid ${DIVIDER}`}}>
                   <div style={{width:34,height:34,borderRadius:10,background:LIGHT,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0}}><i className={`ti ${icon}`} style={{fontSize:18,color:ACCENT}}/></div>
@@ -1939,12 +1947,8 @@ export default function App(){
               );
               return(<div style={{background:"#fff",border:`0.5px solid ${DIVIDER}`,borderRadius:14,overflow:"hidden"}}>
                 <div style={{padding:"12px 16px",fontSize:12,color:"#888",fontWeight:500}}>알림 종류</div>
-                {row("ti-message-circle","채팅 알림","새 채팅 메시지가 오면 알려줘요",
-                  <button onClick={()=>setNotifyPref("chat",!chatOn)} aria-label="채팅 알림" aria-pressed={chatOn} style={{width:46,height:26,borderRadius:13,border:"none",cursor:"pointer",position:"relative",flexShrink:0,background:chatOn?ACCENT:"#ccc",transition:"background .15s"}}>
-                    <span style={{position:"absolute",top:3,left:chatOn?23:3,width:20,height:20,borderRadius:"50%",background:"#fff",transition:"left .15s"}}/>
-                  </button>)}
-                {/* 새 물품·키워드 알림은 3·4단계에서 추가 */}
-                {row("ti-package","새 물품·일자리 알림","준비 중이에요",<span style={{fontSize:11,color:"#bbb",flexShrink:0}}>준비 중</span>)}
+                {row("ti-message-circle","채팅 알림","새 채팅 메시지가 오면 알려줘요",sw(chatOn,()=>setNotifyPref("chat",!chatOn),"채팅 알림"))}
+                {row("ti-package","새 물품·일자리 알림","새 나눔·판매·구해요·일자리 글이 올라오면 알려줘요",sw(newItemOn,()=>setNotifyPref("newItem",!newItemOn),"새 물품·일자리 알림"))}
                 {row("ti-tag","키워드 알림","준비 중이에요",<span style={{fontSize:11,color:"#bbb",flexShrink:0}}>준비 중</span>)}
                 {!granted&&<div style={{padding:"10px 16px",fontSize:11,color:"#e65100",background:"#fff8f0",borderTop:`0.5px solid ${DIVIDER}`,lineHeight:1.6}}>기기 알림 권한이 꺼져 있어서, 위 설정과 관계없이 알림이 오지 않아요.</div>}
               </div>);
