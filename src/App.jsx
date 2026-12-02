@@ -805,7 +805,8 @@ export default function App(){
         if(r.id===chatId)return sum;
         return sum+(r.unreadCount?.[uid]||0);
       },0);
-      const p=remaining>0?navigator.setAppBadge(remaining):navigator.clearAppBadge();
+      const total=remaining+newPostBadgePartRef.current;
+      const p=total>0?navigator.setAppBadge(total):navigator.clearAppBadge();
       p?.catch(()=>{});
     }
   }
@@ -1257,7 +1258,9 @@ export default function App(){
     if(!currentUser)return;
     const prev=userProfile?.notify||{};
     setUserProfile(p=>({...p,notify:{...(p?.notify||{}),[key]:val}}));
-    try{await setDoc(doc(db,"userPrivate",currentUser.uid),{notify:{[key]:val}},{merge:true});}
+    // 새 글 알림을 끄면 안 본 새 글 수도 함께 0 으로 (끈 뒤 배지에 숫자가 남지 않게)
+    const extra=key==="newItem"&&val===false?{newPostUnread:0}:{};
+    try{await setDoc(doc(db,"userPrivate",currentUser.uid),{notify:{[key]:val},...extra},{merge:true});}
     catch(e){
       console.error("[setNotifyPref]",e);
       setUserProfile(p=>({...p,notify:prev}));
@@ -1283,6 +1286,40 @@ export default function App(){
   const likedItems=useMemo(()=>items.filter(i=>i.likedBy?.includes(currentUser?.uid)),[items,currentUser]);
   const myItems=useMemo(()=>items.filter(i=>i.sellerId===currentUser?.uid),[items,currentUser]);
   const filtAdminUsers=useMemo(()=>adminUserQ?allUsers.filter(u=>u.name?.includes(adminUserQ)||u.affiliation?.includes(adminUserQ)):allUsers,[allUsers,adminUserQ]);
+  // ── 안 본 새 글 수 (userPrivate.newPostUnread) — 서버가 새 글 알림을 보낼 때 +1, 앱이 보이면 0 ──
+  const [newPostUnread,setNewPostUnread]=useState(0);
+  const [newItemNotifyOn,setNewItemNotifyOn]=useState(NEW_ITEM_NOTIFY_DEFAULT_ON);
+  useEffect(()=>{
+    const uid=currentUser?.uid;
+    if(!uid){setNewPostUnread(0);return;}
+    return onSnapshot(doc(db,"userPrivate",uid),snap=>{
+      const d=snap.exists()?snap.data():{};
+      setNewPostUnread(Number(d.newPostUnread)||0);
+      setNewItemNotifyOn(d.notify?.newItem??NEW_ITEM_NOTIFY_DEFAULT_ON);
+    },()=>{});
+  },[currentUser?.uid]);
+  // 서버와 같은 규칙: 새 글 알림을 켠 사용자만 더하고 상한은 99
+  const newPostBadgePart=newItemNotifyOn?Math.min(Math.max(newPostUnread,0),99):0;
+  const newPostBadgePartRef=useRef(0);
+  newPostBadgePartRef.current=newPostBadgePart;
+  // 앱이 화면에 보이면 "봤다"로 간주해 0 으로 되돌린다 (보이는 동안 새 글이 와도 즉시 0)
+  const clearNewPostUnread=useCallback(()=>{
+    const uid=currentUser?.uid;
+    if(!uid)return;
+    setNewPostUnread(0);
+    setDoc(doc(db,"userPrivate",uid),{newPostUnread:0},{merge:true}).catch(()=>{});
+  },[currentUser?.uid]);
+  useEffect(()=>{
+    if(newPostUnread>0&&document.visibilityState==="visible")clearNewPostUnread();
+  },[newPostUnread,clearNewPostUnread]);
+  useEffect(()=>{
+    const onVisible=()=>{if(document.visibilityState==="visible"&&newPostUnreadRef.current>0)clearNewPostUnread();};
+    document.addEventListener("visibilitychange",onVisible);
+    return()=>document.removeEventListener("visibilitychange",onVisible);
+  },[clearNewPostUnread]);
+  const newPostUnreadRef=useRef(0);
+  newPostUnreadRef.current=newPostUnread;
+
   const unreadMsgCount=useMemo(()=>{
     const uid=currentUser?.uid;
     if(!uid)return 0;
@@ -1292,24 +1329,25 @@ export default function App(){
     },0);
   },[chatRooms,activeChat,screen,currentUser]);
 
-  // ── 앱 아이콘 뱃지 (App Badging API, iOS 16.4+) ──
+  // ── 앱 아이콘 뱃지 (App Badging API, iOS 16.4+) ── 값 = 안 읽은 채팅 + 안 본 새 글
+  const badgeTotal=unreadMsgCount+newPostBadgePart;
   useEffect(()=>{
     if(!navigator.setAppBadge)return;
-    const p=unreadMsgCount>0?navigator.setAppBadge(unreadMsgCount):navigator.clearAppBadge();
+    const p=badgeTotal>0?navigator.setAppBadge(badgeTotal):navigator.clearAppBadge();
     p?.catch(()=>{});
-  },[unreadMsgCount]);
+  },[badgeTotal]);
 
   // 백그라운드→포그라운드 복귀 시 뱃지 재보정 (iOS PWA onSnapshot 재연결 지연 대응)
   useEffect(()=>{
     if(!navigator.setAppBadge)return;
     const onVisible=()=>{
       if(document.visibilityState!=="visible")return;
-      const p=unreadMsgCount>0?navigator.setAppBadge(unreadMsgCount):navigator.clearAppBadge();
+      const p=badgeTotal>0?navigator.setAppBadge(badgeTotal):navigator.clearAppBadge();
       p?.catch(()=>{});
     };
     document.addEventListener("visibilitychange",onVisible);
     return()=>document.removeEventListener("visibilitychange",onVisible);
-  },[unreadMsgCount]);
+  },[badgeTotal]);
 
   // ── Hash routing ──
   // Phase1: auth 완료 후 1회 실행. ENTRY_HASH 사용 (window.location.hash가 이미 지워졌어도 안전)
