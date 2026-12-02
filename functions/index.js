@@ -2,13 +2,16 @@ const { onDocumentCreated, onDocumentUpdated, onDocumentWritten } = require("fir
 const admin = require("firebase-admin");
 admin.initializeApp();
 
-// FCM 토큰 조회: userPrivate 우선, 없으면 users (전환기 fallback)
-async function getFcmToken(uid) {
+// 발송 대상 조회: FCM 토큰(userPrivate 우선, 없으면 users — 전환기 fallback) + 알림 설정(notify)
+async function getPushTarget(uid) {
   const priv = await admin.firestore().doc(`userPrivate/${uid}`).get();
-  const t = priv.data()?.fcmToken;
-  if (t) return t;
-  const user = await admin.firestore().doc(`users/${uid}`).get();
-  return user.data()?.fcmToken || null;
+  const d = priv.data() || {};
+  let token = d.fcmToken || null;
+  if (!token) {
+    const user = await admin.firestore().doc(`users/${uid}`).get();
+    token = user.data()?.fcmToken || null;
+  }
+  return { token, notify: d.notify || {} };
 }
 
 // 무효 토큰 제거: 저장된 값이 방금 실패한 토큰과 같을 때만 지운다
@@ -57,13 +60,16 @@ exports.onNewMessage = onDocumentCreated(
       return;
     }
 
-    const fcmToken = await getFcmToken(recipientId);
+    const { token: fcmToken, notify } = await getPushTarget(recipientId);
 
     console.log("[onNewMessage]", JSON.stringify({
       tokenTargetUid: recipientId,
       hasToken: !!fcmToken,
+      chatEnabled: notify.chat !== false,
     }));
 
+    // 수신자가 채팅 알림을 껐으면 발송하지 않는다 (설정이 없으면 켜짐 — 기존 사용자 영향 없음)
+    if (notify.chat === false) return;
     if (!fcmToken) return;
 
     // 수신자의 안 읽은 메시지 총 개수 계산 (unreadCount.[recipientId] 합산)
